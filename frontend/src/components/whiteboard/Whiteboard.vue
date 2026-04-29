@@ -1,5 +1,5 @@
 <template>
-  <div class="whiteboard-container" :class="{ 'whiteboard-locked': isLocked }">
+  <div class="whiteboard-container" :class="{ 'whiteboard-locked': isLocked, 'syncing': isSyncing }">
     <div class="whiteboard-toolbar">
       <div class="toolbar-group">
         <el-tooltip content="选择工具" placement="top">
@@ -253,6 +253,13 @@
           </el-button>
         </el-tooltip>
       </div>
+      
+      <el-divider direction="vertical" />
+      
+      <div class="toolbar-group sync-status" v-if="pendingOperationsCount > 0">
+        <el-icon class="sync-icon" :class="{ 'syncing': isSyncing }"><Loading /></el-icon>
+        <span class="pending-count">{{ pendingOperationsCount }}</span>
+      </div>
     </div>
     
     <div class="whiteboard-canvas-container" ref="canvasContainerRef">
@@ -270,17 +277,22 @@
         <el-icon class="locked-icon"><Lock /></el-icon>
         <p>白板已锁定</p>
       </div>
+      
+      <div v-if="isSyncing" class="sync-overlay">
+        <el-icon class="sync-icon"><Loading /></el-icon>
+        <p>正在同步白板数据...</p>
+      </div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, nextTick, watch, onBeforeUnmount } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Pointer, Edit, Minus, Crop, CircleCheck, Right,
   Document, Sunny, Delete, Back, Trash, ArrowLeft,
-  ArrowRight, Plus, Picture, Lock, Unlock
+  ArrowRight, Plus, Picture, Lock, Unlock, Loading
 } from '@element-plus/icons-vue'
 import { useClassroomStore } from '@/stores/classroom'
 
@@ -301,6 +313,7 @@ const bgColor = ref('#ffffff')
 const isLocked = computed(() => classroomStore.whiteboardLocked)
 const currentPage = ref(1)
 const totalPages = ref(1)
+)
 
 const history = ref([])
 const historyIndex = ref(-1)
@@ -308,6 +321,22 @@ const maxHistoryLength = ref(50)
 
 const startPoint = ref({ x: 0, y: 0 })
 const currentPath = ref([])
+
+const isSyncing = ref(false)
+
+const localSequence = ref(0)
+const serverSequence = ref(0)
+const pendingOperations = ref(new Map())
+const sentOperations = ref(new Map())
+const confirmedOperations = ref(new Set())
+const failedOperations = ref([])
+
+const operationIdCounter = ref(0)
+
+const MAX_PENDING_SIZE = 500
+const MAX_CACHE_SIZE = 10000
+const RETRY_INTERVAL = 5000
+const MAX_RETRIES = 10
 
 const predefineColors = [
   '#ff4500',
@@ -325,6 +354,20 @@ const predefineColors = [
   '#000000',
   '#ffffff'
 ]
+
+const pendingOperationsCount = computed(() => {
+  return pendingOperations.value.size + failedOperations.value.length
+})
+
+const generateOperationId = () => {
+  operationIdCounter.value++
+  return `wb_${Date.now()}_${operationIdCounter.value}`
+}
+
+const getNextSequence = () => {
+  localSequence.value++
+  return localSequence.value
+}
 
 const selectTool = (tool) => {
   if (isLocked.value && tool !== 'select') {
@@ -464,13 +507,270 @@ const onMouseUp = (e) => {
   }
   
   saveToHistory()
-  broadcastAction('draw', {
+  
+  const operationId = generateOperationId()
+  const sequence = getNextSequence()
+  
+  const payload = {
     tool: currentTool.value,
     path: currentPath.value,
     color: currentColor.value,
     strokeWidth: strokeWidth.value,
-    opacity: opacity.value
+    opacity: opacity.value,
+    page: currentPage.value
+  }
+  
+  queueAndSendOperation(operationId, sequence, 'draw', payload)
+}
+
+const queueAndSendOperation = (operationId, sequence, action, payload) => {
+  if (confirmedOperations.value.has(operationId)) {
+    console.log('Operation already confirmed, skipping:', operationId)
+    return
+  }
+  
+  const operation = {
+    type: 'whiteboard_action',
+    action,
+    payload,
+    sequence,
+    operation_id: operationId,
+    timestamp: Date.now()
+  }
+  
+  if (pendingOperations.value.size >= MAX_PENDING_SIZE) {
+    const sortedKeys = Array.from(pendingOperations.value.keys())
+      .sort((a, b) => {
+        const aOp = pendingOperations.value.get(a)
+        const bOp = pendingOperations.value.get(b)
+        return aOp.timestamp - bOp.timestamp
+      })
+    
+    const removeCount = Math.floor(MAX_PENDING_SIZE * 0.1)
+    for (let i = 0; i < removeCount; i++) {
+      pendingOperations.value.delete(sortedKeys[i])
+    }
+  }
+  
+  pendingOperations.value.set(operationId, {
+    ...operation,
+    retries: 0,
+    status: 'pending'
   })
+  
+  sendOperation(operation, operationId)
+}
+
+const sendOperation = (operation, operationId) => {
+  const ws = window.classroomWs
+  
+  if (ws && ws.isConnected) {
+    try {
+      ws.send(operation)
+      
+      if (pendingOperations.value.has(operationId)) {
+        const op = pendingOperations.value.get(operationId)
+        op.status = 'sent'
+        op.sentAt = Date.now()
+        pendingOperations.value.set(operationId, op)
+      }
+      
+      if (sentOperations.value.set(operationId, {
+        ...operation,
+        sentAt: Date.now()
+      }))
+      
+      if (sentOperations.value.size > MAX_CACHE_SIZE) {
+        const keys = Array.from(sentOperations.value.keys())
+        const removeCount = Math.floor(MAX_CACHE_SIZE / 2)
+        for (let i = 0; i < removeCount; i++) {
+          sentOperations.value.delete(keys[i])
+        }
+      }
+      
+    } catch (e) {
+      console.error('Failed to send whiteboard operation:', e)
+      markAsFailed(operationId, e.message)
+    }
+  } else {
+    console.log('WebSocket not connected, queuing operation:', operationId)
+  }
+}
+
+const markAsFailed = (operationId, error) => {
+  if (pendingOperations.value.has(operationId)) {
+    const op = pendingOperations.value.get(operationId)
+    op.status = 'failed'
+    op.error = error
+    op.lastErrorAt = Date.now()
+    pendingOperations.value.set(operationId, op)
+    
+    failedOperations.value.push({
+      ...op,
+      operationId
+    })
+  }
+}
+
+const retryFailedOperations = () => {
+  const toRetry = failedOperations.value.filter(op => op.retries < MAX_RETRIES)
+  const toAbandon = failedOperations.value.filter(op => op.retries >= MAX_RETRIES)
+  
+  if (toAbandon.length > 0) {
+    console.warn(`Abandoning ${toAbandon.length} operations after max retries')
+    toAbandon.forEach(op => pendingOperations.value.delete(op.operationId))
+  }
+  
+  failedOperations.value = toAbandon
+  
+  toRetry.forEach(op => {
+    op.retries++
+    op.status = 'retrying'
+    pendingOperations.value.set(op.operationId, op)
+    sendOperation(op, op.operationId)
+  })
+  
+  return toRetry.length
+}
+
+const handleRemoteWhiteboardAction = (data) => {
+  const { action, payload, sequence, operation_id: operationId, user_id: userId } = data
+  
+  if (!operationId || confirmedOperations.value.has(operationId)) {
+    console.log('Duplicate or invalid operation, skipping:', operationId)
+    return
+  }
+  
+  if (sequence && sequence > serverSequence.value + 1) {
+    console.log(`Out of order sequence: ${sequence}, expected: ${serverSequence.value + 1}. Requesting sync.`)
+    requestWhiteboardSync()
+  }
+  
+  if (sequence) {
+    serverSequence.value = Math.max(serverSequence.value, sequence)
+  }
+  
+  confirmedOperations.value.add(operationId)
+  
+  if (confirmedOperations.value.size > MAX_CACHE_SIZE) {
+    const arr = Array.from(confirmedOperations.value)
+    confirmedOperations.value = new Set(arr.slice(-MAX_CACHE_SIZE / 2))
+  }
+  
+  applyRemoteAction(action, payload)
+}
+
+const applyRemoteAction = (action, payload) => {
+  const context = ctx.value
+  if (!context) return
+  
+  if (action === 'draw') {
+    const { tool, path, color, strokeWidth: width, opacity: op, page } = payload
+    
+    if (page && page !== currentPage.value) {
+      return
+    }
+    
+    context.save()
+    context.strokeStyle = color
+    context.lineWidth = width
+    context.lineCap = 'round'
+    context.lineJoin = 'round'
+    context.globalAlpha = op / 100
+    
+    if (tool === 'pencil' || tool === 'highlighter') {
+      if (path && path.length > 1) {
+        context.beginPath()
+        context.moveTo(path[0].x, path[0].y)
+        
+        for (let i = 1; i < path.length; i++) {
+          context.lineTo(path[i].x, path[i].y)
+        }
+        
+        if (tool === 'highlighter') {
+          context.globalCompositeOperation = 'multiply'
+        }
+        
+        context.stroke()
+        context.globalCompositeOperation = 'source-over'
+      }
+    } else if (tool === 'eraser') {
+      if (path) {
+        const eraserSize = width * 2
+        path.forEach(point => {
+          context.clearRect(
+            point.x - eraserSize / 2,
+            point.y - eraserSize / 2,
+            eraserSize,
+            eraserSize
+          )
+        })
+      }
+    } else if (tool === 'line' && path && path.length >= 2) {
+      context.beginPath()
+      context.moveTo(path[0].x, path[0].y)
+      context.lineTo(path[path.length - 1].x, path[path.length - 1].y)
+      context.stroke()
+    } else if (tool === 'rectangle' && path && path.length >= 2) {
+      const width = path[path.length - 1].x - path[0].x
+      const height = path[path.length - 1].y - path[0].y
+      context.strokeRect(path[0].x, path[0].y, width, height)
+    }
+    
+    context.restore()
+    saveToHistory()
+  } else if (action === 'lock') {
+    classroomStore.whiteboardLocked = payload.locked
+  } else if (action === 'clear') {
+    const canvas = canvasRef.value
+    if (context && canvas) {
+      context.fillStyle = bgColor.value
+      context.fillRect(0, 0, canvas.width, canvas.height)
+      saveToHistory()
+    }
+  }
+}
+
+const requestWhiteboardSync = () => {
+  const ws = window.classroomWs
+  if (ws && ws.isConnected) {
+    ws.send({
+      type: 'whiteboard_sync_request',
+      client_sequence: serverSequence.value
+    })
+  }
+}
+
+const handleWhiteboardSyncResponse = (data) => {
+  const { current_sequence: currentSeq, operations } = data
+  
+  console.log(`Sync response: current=${currentSeq}, operations=${operations?.length || 0}`)
+  
+  if (operations && operations.length > 0) {
+    isSyncing.value = true
+    
+    operations
+      .sort((a, b) => a.sequence - b.sequence)
+      .forEach(op => {
+        applyRemoteAction(op.action, op.payload)
+        
+        if (op.operation_id) {
+          confirmedOperations.value.add(op.operation_id)
+        }
+        
+        if (op.sequence > serverSequence.value) {
+          serverSequence.value = op.sequence
+        }
+      })
+    
+    setTimeout(() => {
+      isSyncing.value = false
+    }, 500)
+  }
+  
+  if (currentSeq > localSequence.value) {
+    localSequence.value = currentSeq
+  }
 }
 
 const drawArrow = (fromX, fromY, toX, toY) => {
@@ -508,6 +808,11 @@ const onBgColorChange = () => {
     ctx.value.fillStyle = bgColor.value
     ctx.value.fillRect(0, 0, canvasRef.value.width, canvasRef.value.height)
     saveToHistory()
+    
+    queueAndSendOperation(generateOperationId(), getNextSequence(), 'background', {
+      color: bgColor.value,
+      page: currentPage.value
+    })
   }
 }
 
@@ -539,6 +844,19 @@ const createTextInput = (x, y) => {
         context.fillText(input.value, x, y + parseInt(input.style.fontSize))
         context.globalAlpha = 1
         saveToHistory()
+        
+        const operationId = generateOperationId()
+        const sequence = getNextSequence()
+        
+        queueAndSendOperation(operationId, sequence, 'draw', {
+          tool: 'text',
+          text: input.value,
+          x,
+          y,
+          color: currentColor.value,
+          fontSize: strokeWidth.value * 4,
+          page: currentPage.value
+        })
       }
     }
     input.remove()
@@ -586,6 +904,18 @@ const handleImageUpload = (e) => {
         context.drawImage(img, x, y, width, height)
         saveToHistory()
         
+        const operationId = generateOperationId()
+        const sequence = getNextSequence()
+        
+        queueAndSendOperation(operationId, sequence, 'image', {
+          x,
+          y,
+          width,
+          height,
+          imageData: event.target.result,
+          page: currentPage.value
+        })
+        
         ElMessage.success('图片插入成功')
       }
     }
@@ -618,6 +948,14 @@ const clearCanvas = async () => {
       context.fillStyle = bgColor.value
       context.fillRect(0, 0, canvas.width, canvas.height)
       saveToHistory()
+      
+      const operationId = generateOperationId()
+      const sequence = getNextSequence()
+      
+      queueAndSendOperation(operationId, sequence, 'clear', {
+        page: currentPage.value
+      })
+      
       ElMessage.success('画布已清空')
     }
   } catch {
@@ -711,23 +1049,13 @@ const clearCanvasWithoutConfirm = () => {
 
 const toggleLock = () => {
   classroomStore.whiteboardLocked = !classroomStore.whiteboardLocked
-  broadcastAction('lock', { locked: classroomStore.whiteboardLocked })
-}
-
-const broadcastAction = (action, payload) => {
-  if (classroomStore.localStream) {
-    try {
-      if (window.classroomWs) {
-        window.classroomWs.send({
-          type: 'whiteboard_action',
-          action,
-          payload
-        })
-      }
-    } catch (e) {
-      console.error('Broadcast whiteboard action failed:', e)
-    }
-  }
+  
+  const operationId = generateOperationId()
+  const sequence = getNextSequence()
+  
+  queueAndSendOperation(operationId, sequence, 'lock', {
+    locked: classroomStore.whiteboardLocked
+  })
 }
 
 const initCanvas = async () => {
@@ -768,7 +1096,51 @@ const initCanvas = async () => {
   })
   
   resizeObserver.observe(container)
+  
+  setupWebSocketListeners()
 }
+
+const setupWebSocketListeners = () => {
+  const checkWebSocket = setInterval(() => {
+    const ws = window.classroomWs
+    if (ws) {
+      clearInterval(checkWebSocket)
+      
+      ws.on('whiteboard_action', handleRemoteWhiteboardAction)
+      
+      ws.on('whiteboard_sync_response', handleWhiteboardSyncResponse)
+      
+      ws.on('connected', () => {
+        if (failedOperations.value.length > 0) {
+          setTimeout(retryFailedOperations, 1000)
+        }
+        
+        if (pendingOperations.value.size > 0) {
+          pendingOperations.value.forEach((op, opId) => {
+            if (op.status === 'pending' || op.status === 'failed') {
+              sendOperation(op, opId)
+            }
+          })
+        }
+      })
+      
+      ws.on('reconnecting', () => {
+        console.log('WebSocket reconnecting...')
+      })
+      
+      ws.on('disconnected', () => {
+        console.log('WebSocket disconnected')
+      })
+    }
+  }, 500)
+  
+  onBeforeUnmount(() => {
+    clearInterval(checkWebSocket)
+    clearInterval(retryTimer)
+  })
+}
+
+let retryTimer = null
 
 watch(classroomStore.whiteboardLocked, (locked) => {
   if (locked && currentTool.value !== 'select') {
@@ -780,6 +1152,21 @@ watch(classroomStore.whiteboardLocked, (locked) => {
 onMounted(() => {
   initCanvas()
   updateCursor()
+  
+  retryTimer = setInterval(() => {
+    if (failedOperations.value.length > 0) {
+      const ws = window.classroomWs
+      if (ws && ws.isConnected) {
+        retryFailedOperations()
+      }
+    }
+  }, RETRY_INTERVAL)
+})
+
+onBeforeUnmount(() => {
+  if (retryTimer) {
+    clearInterval(retryTimer)
+  }
 })
 </script>
 
@@ -790,6 +1177,10 @@ onMounted(() => {
   height: 100%;
   background: #f5f7fa;
   position: relative;
+}
+
+.whiteboard-container.syncing {
+  opacity: 0.95;
 }
 
 .whiteboard-toolbar {
@@ -807,6 +1198,26 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.sync-status {
+  background: #ecf5ff;
+  border-radius: 16px;
+  padding: 4px 12px;
+  color: #409eff;
+}
+
+.sync-icon {
+  animation: pulse 1.5s infinite;
+}
+
+.sync-icon.syncing {
+  animation: spin 1s linear infinite;
+}
+
+.pending-count {
+  font-size: 12px;
+  margin-left: 4px;
 }
 
 .stroke-width-control {
@@ -864,6 +1275,27 @@ onMounted(() => {
   justify-content: center;
   color: #fff;
   backdrop-filter: blur(2px);
+  z-index: 10;
+}
+
+.sync-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(255, 255, 255, 0.8);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: #409eff;
+  z-index: 15;
+}
+
+.sync-overlay .sync-icon {
+  font-size: 48px;
+  margin-bottom: 16px;
 }
 
 .locked-icon {
@@ -882,5 +1314,23 @@ onMounted(() => {
 :deep(.el-color-picker__trigger) {
   border: 1px solid #dcdfe6;
   border-radius: 4px;
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.5;
+  }
 }
 </style>
